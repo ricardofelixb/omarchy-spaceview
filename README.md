@@ -115,6 +115,40 @@ hl.gesture({ fingers = 4, direction = "up", action = spaceview("summon") })
 hl.gesture({ fingers = 4, direction = "down", action = spaceview("hide") })
 ```
 
+### Recommended: Hyprland rules for the animation and previews
+
+Spaceview animates its own open and close, and Hyprland's fade for the layer
+would show the real windows through the overview while the workspace shrinks
+into its card. Windows on hidden workspaces also stop drawing, so a window
+resized there, as when you drag another window in or out, would show its old
+picture in its new size. Add this to the local `spaceview.lua`; the second
+rule keeps windows drawing only while the overview is open:
+
+```lua
+hl.layer_rule({ match = { namespace = "spaceview" }, no_anim = true, animation = "none" })
+
+local keep_drawing = hl.window_rule({
+  name = "spaceview-keep-drawing",
+  match = { class = ".*" },
+  render_unfocused = true,
+  enabled = false,
+})
+local open_layers = 0
+hl.on("layer.opened", function(layer)
+  if layer.namespace ~= "spaceview" then return end
+  open_layers = open_layers + 1
+  keep_drawing:set_enabled(true)
+end)
+hl.on("layer.closed", function(layer)
+  if layer.namespace ~= "spaceview" or open_layers == 0 then return end
+  open_layers = open_layers - 1
+  if open_layers == 0 then keep_drawing:set_enabled(false) end
+end)
+```
+
+A page that lays itself out with scripts, such as a Google Form, still waits
+until its workspace is shown to adjust to a new size.
+
 ### Optional: physical-click dragging only
 
 Qt cannot distinguish a tap-generated pointer click from a physical click.

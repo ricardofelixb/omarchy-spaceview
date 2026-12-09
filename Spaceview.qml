@@ -37,14 +37,83 @@ Item {
   property point dragScenePosition: Qt.point(0, 0)
   property int selectedCardIndex: -1
 
-  readonly property var workspaceModel: root.workspaceIds()
+  // Open and close animation. The lifted card is the workspace on the desktop
+  // behind the overview: at lift 1 it covers the screen with every window
+  // where it really sits, over the wallpaper; at 0 it rests in the grid.
+  // reveal fades the rest of the overview in after it, and stageOpacity the
+  // whole overview where no card can lift (the drawer is open over it).
+  property bool closing: false
+  property bool waitingToReveal: false
+  property int liftedWorkspaceId: -1
+  // Where a selection is taking us, so closing lifts that card instead of
+  // the current one. 0 when nothing was selected.
+  property int exitWorkspaceId: 0
+  property real lift: 0
+  property real reveal: 1
+  property real stageOpacity: 1
+  readonly property int liftDuration: 350
+  // When leaving switched workspace behind the overview, Hyprland's own
+  // workspace slide may still be finishing as the card lands. The overview
+  // already shows the end state, so it holds it until the slide has settled.
+  readonly property int workspaceSlideSettle: 520
+  property real switchedAt: 0
+  // Focusing a window makes Hyprland warp the cursor to its centre. When a
+  // window is picked with the pointer, the cursor goes back to where the hand
+  // left it: the last place the overview saw it.
+  property var cursorLanding: null
+  // The grid as it stood when closing began: switching workspace behind the
+  // closing overview must not reshuffle the cards under the animation.
+  property var frozenCards: null
+
+  readonly property var backgroundService: {
+    var _ = root.shell ? root.shell.services : null
+    return root.shell && typeof root.shell.serviceFor === "function"
+      ? root.shell.serviceFor("omarchy.background") : null
+  }
+  readonly property string wallpaperPath: {
+    var service = root.backgroundService
+    var path = service ? String(service.displayedBackground || service.currentBackground || "") : ""
+    return path || Quickshell.env("HOME") + "/.local/state/omarchy/current/background"
+  }
+
+  readonly property var workspaceModel: root.frozenCards ? root.frozenCards.ids : root.workspaceIds()
   readonly property int workspaceCount: workspaceModel.length
-  readonly property int nextWorkspaceId: root.nextWorkspaceAfter(workspaceModel)
+  readonly property int nextWorkspaceId: root.frozenCards ? root.frozenCards.next : root.nextWorkspaceAfter(workspaceModel)
   readonly property var overviewCardModel: {
     var ids = workspaceModel.slice()
     if (nextWorkspaceId > 0) ids.push(nextWorkspaceId)
     return ids
   }
+  // The cards the grid shows, kept in step with overviewCardModel by edits
+  // rather than replaced: a Repeater rebuilds every card when its model is
+  // swapped, restarting every live capture behind an app icon.
+  ListModel { id: cardList }
+
+  // Pictures of windows taken as their drag begins; see WindowPreview.
+  QtObject {
+    id: windowSnapshots
+    property var frames: ({})
+  }
+
+  function syncCardList() {
+    var ids = root.overviewCardModel
+    for (var i = cardList.count - 1; i >= 0; i--) {
+      if (ids.indexOf(cardList.get(i).cardId) === -1) cardList.remove(i)
+    }
+    for (var j = 0; j < ids.length; j++) {
+      var found = -1
+      for (var k = j; k < cardList.count; k++) {
+        if (cardList.get(k).cardId === ids[j]) { found = k; break }
+      }
+      if (found === -1) cardList.insert(j, { cardId: ids[j] })
+      else if (found !== j) cardList.move(found, j, 1)
+    }
+    if (cardList.count > ids.length) cardList.remove(ids.length, cardList.count - ids.length)
+  }
+
+  onOverviewCardModelChanged: root.syncCardList()
+  Component.onCompleted: root.syncCardList()
+
   readonly property var drawerWorkspace: root.findDrawerWorkspace()
   readonly property int gridCardCount: overviewCardModel.length
   readonly property int cardCount: gridCardCount + 1
@@ -141,6 +210,8 @@ Item {
   }
 
   function activateDrawer() {
+    if (root.closing) return
+    root.exitWorkspaceId = -1
     root.flushPendingReposition()
     root.dismissThenActivate(function() {
       if (!root.drawerIsOpen())
@@ -168,7 +239,8 @@ Item {
     for (var i = 0; i < values.length; i++) {
       var workspace = values[i]
       var id = workspace.id
-      if (id > 0 && id <= 10
+      // Hyprland can briefly list a recreated workspace twice.
+      if (id > 0 && id <= 10 && ids.indexOf(id) === -1
           && (workspace.toplevels.values.length > 0 || (focused && id === focused.id)))
         ids.push(id)
     }
@@ -280,8 +352,62 @@ Item {
     }
   }
 
+  function focusedWorkspaceId() {
+    return Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : -1
+  }
+
+  // A card can lift only onto a desktop it matches: a numbered workspace
+  // shown in the grid, with no drawer drawn over it.
+  function liftableWorkspace(workspaceId) {
+    if (workspaceId <= 0 || workspaceId > 10 || root.drawerIsOpen()) return -1
+    return root.overviewCardModel.indexOf(workspaceId) !== -1 ? workspaceId : -1
+  }
+
+  function cardFor(workspaceId) {
+    var index = root.overviewCardModel.indexOf(workspaceId)
+    return index >= 0 ? cardRepeater.itemAt(index) : null
+  }
+
+  // The overview stays invisible until the lifted card shows real frames and
+  // the wallpaper has decoded, so its first frame matches the desktop.
+  function revealWhenReady() {
+    if (!root.waitingToReveal) return
+    var card = root.cardFor(root.liftedWorkspaceId)
+    if (card && (!card.previewsReady || !card.geometryReady)) return
+    if (wallpaper.path !== "" && !wallpaper.video && !wallpaper.ready && !wallpaper.failed) return
+    root.startOpenAnimation()
+  }
+
+  function startOpenAnimation() {
+    root.waitingToReveal = false
+    revealTimeout.stop()
+    closeAnimation.stop()
+    if (root.liftedWorkspaceId > 0) root.stageOpacity = 1
+    openAnimation.restart()
+  }
+
+  // Leaving for another workspace: switch to it now, hidden behind the
+  // overview, so the desktop already shows it when the lifted card lands.
+  // Window focus still waits for the unmap; the exclusive grab refuses it.
+  function leaveFor(workspaceId) {
+    root.exitWorkspaceId = workspaceId
+    if (root.liftableWorkspace(workspaceId) > 0 && workspaceId !== root.focusedWorkspaceId()) {
+      root.switchedAt = Date.now()
+      Hyprland.dispatch("hl.dsp.focus({ workspace = \"" + workspaceId + "\" })")
+    }
+  }
+
   function open() {
+    var reopening = root.opened || root.closing
+    closeAnimation.stop()
+    slideSettleTimer.stop()
+    root.switchedAt = 0
+    root.cursorLanding = null
+    root.closing = false
+    root.frozenCards = null
+    root.exitWorkspaceId = 0
     root.pendingActivation = null
+    windowSnapshots.frames = ({})
     Hyprland.refreshToplevels()
     Hyprland.refreshWorkspaces()
     Hyprland.refreshMonitors()
@@ -293,6 +419,19 @@ Item {
     root.selectedCardIndex = root.initialSelectedCardIndex()
     root.opened = true
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+
+    // Reopened mid-close: play back from wherever the close got to.
+    if (reopening) {
+      root.startOpenAnimation()
+      return
+    }
+    root.liftedWorkspaceId = root.liftableWorkspace(root.focusedWorkspaceId())
+    root.lift = root.liftedWorkspaceId > 0 ? 1 : 0
+    root.reveal = root.liftedWorkspaceId > 0 ? 0 : 1
+    root.stageOpacity = 0
+    root.waitingToReveal = true
+    revealTimeout.restart()
+    Qt.callLater(root.revealWhenReady)
   }
 
   function close() {
@@ -302,7 +441,56 @@ Item {
 
     root.draggedToplevel = null
     root.selectedCardIndex = -1
+    if (!root.opened) return
+
+    // Hold the panel up while the chosen card grows back over the screen.
+    var target = root.exitWorkspaceId !== 0 ? root.exitWorkspaceId : root.focusedWorkspaceId()
+    root.exitWorkspaceId = 0
+    root.closing = panel.visible
     root.opened = false
+    if (!root.closing) return
+
+    root.frozenCards = { ids: root.workspaceModel, next: root.nextWorkspaceId }
+
+    root.waitingToReveal = false
+    revealTimeout.stop()
+    openAnimation.stop()
+    root.liftedWorkspaceId = root.liftableWorkspace(target)
+    closeAnimation.restart()
+  }
+
+  // Called when a window is picked with the pointer, before it is activated.
+  function rememberCursor() {
+    root.cursorLanding = pointer.hovered ? pointer.point.scenePosition : null
+  }
+
+  function followCursor() {
+    if (root.closing && root.cursorLanding && pointer.hovered)
+      root.cursorLanding = pointer.point.scenePosition
+  }
+
+  // The monitor's place in Hyprland's global layout, for cursor moves.
+  function moveCursorTo(point) {
+    var bounds = root.monitorBoundsFor(-1)
+    var x = Math.round(point.x + (bounds ? bounds.x : 0))
+    var y = Math.round(point.y + (bounds ? bounds.y : 0))
+    Hyprland.dispatch("hl.dsp.cursor.move({ x = " + x + ", y = " + y + " })")
+  }
+
+  function closeAnimationFinished() {
+    var wait = root.switchedAt > 0 ? root.workspaceSlideSettle - (Date.now() - root.switchedAt) : 0
+    root.switchedAt = 0
+    if (wait > 0) {
+      slideSettleTimer.interval = wait
+      slideSettleTimer.restart()
+    } else {
+      root.finishClosing()
+    }
+  }
+
+  function finishClosing() {
+    root.closing = false
+    root.frozenCards = null
   }
 
   function dismiss() {
@@ -325,10 +513,12 @@ Item {
   }
 
   function activateWorkspace(workspaceId) {
-    if (workspaceId <= 0 || workspaceId > 10) return
+    if (workspaceId <= 0 || workspaceId > 10 || root.closing) return
     root.requestedWorkspaceId = workspaceId
+    root.leaveFor(workspaceId)
     root.dismissThenActivate(function() {
-      Hyprland.dispatch("hl.dsp.focus({ workspace = \"" + workspaceId + "\" })")
+      if (root.focusedWorkspaceId() !== workspaceId)
+        Hyprland.dispatch("hl.dsp.focus({ workspace = \"" + workspaceId + "\" })")
     })
   }
 
@@ -356,11 +546,16 @@ Item {
   }
 
   function activateWindow(toplevel) {
+    if (root.closing) return
+    root.leaveFor(root.sourceWorkspaceId(toplevel))
     var address = root.normalizedAddress(toplevel)
     if (address) {
       root.requestedWindowAddress = address
       root.dismissThenActivate(function() {
         Hyprland.dispatch("hl.dsp.focus({ window = \"address:" + address + "\" })")
+        // Focusing a window warps the cursor to its centre; put it back.
+        if (root.cursorLanding) root.moveCursorTo(root.cursorLanding)
+        root.cursorLanding = null
       })
     }
     else if (toplevel && toplevel.wayland) {
@@ -463,7 +658,7 @@ Item {
     id: panel
 
     screen: root.targetScreen
-    visible: root.opened && root.targetScreen !== null
+    visible: (root.opened || root.closing) && root.targetScreen !== null
     anchors { top: true; bottom: true; left: true; right: true }
     color: "transparent"
     WlrLayershell.namespace: "spaceview"
@@ -471,16 +666,45 @@ Item {
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
     exclusionMode: ExclusionMode.Ignore
 
-    // The theme's menu scrim is tuned for small panels; a fullscreen grid needs
-    // a deeper veil, so the theme tint is kept and backed with its background.
-    Rectangle {
+    // The desktop's own wallpaper, so the lifted card shrinks away from an
+    // empty desk rather than from a dimmed copy of the windows.
+    Item {
       anchors.fill: parent
-      color: Color.menu.scrim
-    }
+      opacity: root.stageOpacity
 
-    Rectangle {
-      anchors.fill: parent
-      color: Util.alpha(Color.background, 0.6)
+      Rectangle {
+        anchors.fill: parent
+        color: Color.background
+      }
+
+      BackgroundMedia {
+        id: wallpaper
+        anchors.fill: parent
+        path: root.wallpaperPath
+        cached: true
+        constrainDecode: true
+        decodeSize: Qt.size(panel.width * Screen.devicePixelRatio, panel.height * Screen.devicePixelRatio)
+        onReadyChanged: root.revealWhenReady()
+        onFailedChanged: root.revealWhenReady()
+      }
+
+      // The theme's menu scrim is tuned for small panels; a fullscreen grid
+      // needs a deeper veil, so the theme tint is kept and backed with its
+      // background. It clears as a card lifts onto the screen.
+      Item {
+        anchors.fill: parent
+        opacity: 1 - root.lift
+
+        Rectangle {
+          anchors.fill: parent
+          color: Color.menu.scrim
+        }
+
+        Rectangle {
+          anchors.fill: parent
+          color: Util.alpha(Color.background, 0.6)
+        }
+      }
     }
 
     MouseArea {
@@ -513,9 +737,15 @@ Item {
       }
     }
 
+    HoverHandler {
+      id: pointer
+      onPointChanged: root.followCursor()
+    }
+
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      opacity: root.stageOpacity
       onMoveRequested: function(dx, dy) { root.moveCardSelection(dx, dy) }
       onActivateRequested: root.activateSelectedCard()
       onCloseRequested: root.dismiss()
@@ -532,15 +762,20 @@ Item {
         width: workspaceGrid.width
         height: root.drawerHeight
         drawer: true
+        reveal: root.reveal
+        snapshots: windowSnapshots
         workspaceId: root.drawerWorkspace ? root.drawerWorkspace.id : -1
         workspace: root.drawerWorkspace
         monitorBounds: root.monitorBoundsFor(workspaceId)
-        capturing: root.opened
+        capturing: root.opened || root.closing
         draggedToplevel: root.draggedToplevel
         keyboardSelected: root.selectedCardIndex === root.gridCardCount
         focused: root.drawerIsOpen()
         onWorkspaceActivated: root.activateDrawer()
-        onWindowActivated: function(toplevel) { root.activateWindow(toplevel) }
+        onWindowActivated: function(toplevel) {
+          root.rememberCursor()
+          root.activateWindow(toplevel)
+        }
         onWindowDragStarted: function(toplevel) { root.beginWindowDrag(toplevel) }
         onWindowDragMoved: function(scenePosition) { root.dragScenePosition = scenePosition }
         onWindowDragFinished: function(toplevel) { root.endWindowDrag(toplevel) }
@@ -558,39 +793,54 @@ Item {
         spacing: root.gridSpacing
 
         Repeater {
-          model: root.overviewCardModel
+          id: cardRepeater
+          model: cardList
+          onItemAdded: root.revealWhenReady()
 
           WorkspaceCard {
-            required property int modelData
+            required property int cardId
             required property int index
 
             readonly property bool isAddCard: root.nextWorkspaceId > 0
               && index === root.workspaceCount
+            readonly property bool lifted: cardId === root.liftedWorkspaceId
+
+            lift: lifted ? root.lift : 0
+            screenSize: Qt.size(panel.width, panel.height)
+            z: lifted ? 1 : 0
+            reveal: lifted ? 1 : root.reveal
+            focusAddress: lifted ? root.requestedWindowAddress : ""
+            snapshots: windowSnapshots
+            onPreviewsReadyChanged: if (lifted) root.revealWhenReady()
+            onGeometryReadyChanged: if (lifted) root.revealWhenReady()
 
             width: root.cardWidth
             height: root.cardHeight
-            workspaceId: modelData
-            workspace: isAddCard ? null : root.workspaceById(modelData)
-            monitorBounds: isAddCard ? null : root.monitorBoundsFor(modelData)
+            workspaceId: cardId
+            workspace: isAddCard ? null : root.workspaceById(cardId)
+            monitorBounds: isAddCard ? null : root.monitorBoundsFor(cardId)
             addWorkspace: isAddCard
-            capturing: root.opened
+            capturing: root.opened || root.closing
             draggedToplevel: root.draggedToplevel
             keyboardSelected: index === root.selectedCardIndex
             focused: !isAddCard && Hyprland.focusedWorkspace !== null
-              && Hyprland.focusedWorkspace.id === modelData
-            onWorkspaceActivated: root.activateWorkspace(modelData)
-            onCloseRequested: root.closeWorkspace(modelData)
-            onWindowActivated: function(toplevel) { root.activateWindow(toplevel) }
+              && Hyprland.focusedWorkspace.id === cardId
+            onWorkspaceActivated: root.activateWorkspace(cardId)
+            onCloseRequested: root.closeWorkspace(cardId)
+            onWindowActivated: function(toplevel) {
+              root.rememberCursor()
+              root.activateWindow(toplevel)
+            }
             onWindowDragStarted: function(toplevel) { root.beginWindowDrag(toplevel) }
             onWindowDragMoved: function(scenePosition) { root.dragScenePosition = scenePosition }
             onWindowDroppedNextTo: function(toplevel, target, direction) {
-              if (root.sourceWorkspaceId(toplevel) === modelData)
-                root.repositionWindow(toplevel, modelData, target, direction)
+              if (root.sourceWorkspaceId(toplevel) === cardId)
+                root.repositionWindow(toplevel, cardId, target, direction)
               else
-                root.moveWindowNextTo(toplevel, modelData, target, direction)
+                root.moveWindowNextTo(toplevel, cardId, target, direction)
             }
             onWindowDragFinished: function(toplevel) { root.endWindowDrag(toplevel) }
-            onWindowDropped: function(toplevel) { root.moveWindowToWorkspace(toplevel, modelData) }
+            onWindowDropped: function(toplevel) { root.moveWindowToWorkspace(toplevel, cardId) }
           }
         }
       }
@@ -617,6 +867,59 @@ Item {
         Hyprland.refreshMonitors()
       if (root.opened && root.layoutEvents.indexOf(name) !== -1) root.refreshSoon()
     }
+  }
+
+  // The open animation: the lifted card settles into the grid, then the
+  // other cards fade in around it. Without a lifted card the overview fades.
+  ParallelAnimation {
+    id: openAnimation
+    NumberAnimation {
+      target: root; property: "stageOpacity"; to: 1
+      duration: 180; easing.type: Easing.OutCubic
+    }
+    NumberAnimation {
+      target: root; property: "lift"; to: 0
+      duration: root.liftDuration; easing.type: Easing.OutQuint
+    }
+    SequentialAnimation {
+      PauseAnimation { duration: root.liftedWorkspaceId > 0 ? 120 : 0 }
+      NumberAnimation {
+        target: root; property: "reveal"; to: 1
+        duration: 230; easing.type: Easing.OutCubic
+      }
+    }
+  }
+
+  // The reverse: the other cards fade first while the chosen card grows
+  // back over the screen. The panel unmaps once it lands.
+  ParallelAnimation {
+    id: closeAnimation
+    NumberAnimation {
+      target: root; property: "reveal"; to: 0
+      duration: 150; easing.type: Easing.OutCubic
+    }
+    NumberAnimation {
+      target: root; property: "lift"; to: root.liftedWorkspaceId > 0 ? 1 : 0
+      duration: root.liftedWorkspaceId > 0 ? root.liftDuration : 0
+      easing.type: Easing.OutQuint
+    }
+    NumberAnimation {
+      target: root; property: "stageOpacity"; to: root.liftedWorkspaceId > 0 ? 1 : 0
+      duration: 180; easing.type: Easing.OutCubic
+    }
+    onFinished: root.closeAnimationFinished()
+  }
+
+  Timer {
+    id: slideSettleTimer
+    onTriggered: root.finishClosing()
+  }
+
+  // A window that never hands over a frame must not keep the overview hidden.
+  Timer {
+    id: revealTimeout
+    interval: 200
+    onTriggered: if (root.waitingToReveal) root.startOpenAnimation()
   }
 
   Timer {

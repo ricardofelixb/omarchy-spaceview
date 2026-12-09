@@ -17,6 +17,57 @@ BorderSurface {
   property bool capturing: true
   // { x, y, width, height } of the workspace's monitor in logical pixels.
   property var monitorBounds: null
+  // 0 in the grid, 1 when the card's stage covers the whole screen, which
+  // puts every window where it sits on the desktop. The open and close
+  // animations run it between the two.
+  property real lift: 0
+  // The screen the card lifts onto, in scene coordinates.
+  property size screenSize: Qt.size(0, 0)
+  readonly property real chrome: 1 - lift
+  // Fades the card in and out with the rest of the overview.
+  property real reveal: 1
+  // The window Hyprland will focus here once the overview closes; empty for
+  // the one this workspace last had focused.
+  property string focusAddress: ""
+  property var snapshots: null
+  // Omarchy outlines windows with a border just outside their geometry. A
+  // lifting card draws the same outline, so nothing pops in when the real
+  // desktop takes over. The plugin cannot read Hyprland's settings, so these
+  // follow Omarchy's defaults: 2px, the theme accent, and grey when inactive.
+  readonly property real outlineWidth: 2
+  readonly property color inactiveOutline: "#aa595959"
+  readonly property string activeAddress: {
+    if (root.focusAddress !== "") return root.focusAddress
+    var windows = root.workspace ? root.workspace.toplevels.values : []
+    var best = "", order = Infinity
+    for (var i = 0; i < windows.length; i++) {
+      var ipc = windows[i] ? windows[i].lastIpcObject : null
+      var history = ipc ? Number(ipc.focusHistoryID) : NaN
+      if (isFinite(history) && history < order) {
+        order = history
+        best = String(ipc.address || "")
+      }
+    }
+    return best
+  }
+  // Hyprland has reported where this workspace's windows sit, so a lifted
+  // card can put them on their real place.
+  readonly property bool geometryReady: {
+    if (!root.monitorBounds) return root.windowCount === 0
+    var windows = root.workspace ? root.workspace.toplevels.values : []
+    for (var i = 0; i < windows.length; i++) {
+      var ipc = windows[i] ? windows[i].lastIpcObject : null
+      if (!ipc || !ipc.at || !ipc.size) return false
+    }
+    return true
+  }
+  readonly property bool previewsReady: {
+    var tiles = stage.children
+    for (var i = 0; i < tiles.length; i++) {
+      if (tiles[i].visible && tiles[i].frameReady === false) return false
+    }
+    return true
+  }
 
   readonly property var toplevelModel: workspace ? workspace.toplevels : []
   readonly property int windowCount: workspace ? workspace.toplevels.values.length : 0
@@ -119,16 +170,31 @@ BorderSurface {
       maxY = Math.max(maxY, rect.y + rect.height)
     }
 
+    // Lifted onto the screen, windows go back to where they really are.
     if (!isFinite(minX)) return { x: 0, y: 0 }
-    return { x: 0.5 - (minX + maxX) / 2, y: 0.5 - (minY + maxY) / 2 }
+    return { x: (0.5 - (minX + maxX) / 2) * chrome, y: (0.5 - (minY + maxY) / 2) * chrome }
   }
 
   // A preview box whose edges fall between physical pixels makes the live
   // capture resample, which smears terminal text on a fractionally scaled
-  // monitor. Round to the device pixel grid instead.
+  // monitor. Round to the device pixel grid instead. Not while lifted: the
+  // card is scaled up then, and so would be the rounding, shifting windows
+  // off their place on the desktop.
   function snap(value) {
+    if (root.lift > 0) return value
     var ratio = Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1
     return Math.round(value * ratio) / ratio
+  }
+
+  // Where a window's tile sits on the stage, in card coordinates.
+  function tileBox(rect) {
+    if (!rect) return { x: 0, y: 0, width: 1, height: 1 }
+    return {
+      x: root.snap((rect.x + root.groupOffset.x) * stage.width + stage.inset),
+      y: root.snap((rect.y + root.groupOffset.y) * stage.height + stage.inset),
+      width: Math.max(1, root.snap(rect.width * stage.width - stage.inset * 2)),
+      height: Math.max(1, root.snap(rect.height * stage.height - stage.inset * 2))
+    }
   }
 
   readonly property int draggedSourceWorkspaceId: draggedToplevel && draggedToplevel.workspace
@@ -201,20 +267,45 @@ BorderSurface {
   signal windowDroppedNextTo(var toplevel, var target, string direction)
   signal windowDragMoved(point scenePosition)
 
-  radius: Style.cornerRadius
+  radius: Style.cornerRadius * chrome
   color: drawer
     ? Util.alpha(Color.menu.background, 0.4)
-    : focused ? Color.menu.background
-    : (occupied ? Util.alpha(Color.menu.background, 0.82) : Util.alpha(Color.menu.background, 0.62))
-  borderSpec: dropHovered
+    : Util.alpha(Color.menu.background, (focused ? 1 : (occupied ? 0.82 : 0.62)) * chrome)
+  borderSpec: lift > 0
+    ? Border.flat(Util.alpha(Color.accent, chrome), root.accentBorderWidth)
+    : dropHovered
     ? Border.withWidth(Border.controlSpec("focus", Color.menu.text, Color.accent), Math.max(Style.space(2), Style.focusBorderWidth))
     : (foreignDrag
       ? Border.withWidth(Border.controlSpec("hover-cursor", Color.menu.text, Color.accent), root.accentBorderWidth)
       : normalBorderSpec)
   clip: true
-  opacity: focused || keyboardSelected || dragActive ? 1 : 0.74
+  opacity: (focused || keyboardSelected || dragActive || lift > 0 ? 1 : 0.74) * reveal
 
-  Behavior on opacity { NumberAnimation { duration: 90 } }
+  // Off while the overview fades: a Behavior restarted on every frame of
+  // another animation holds its start value until that animation ends.
+  Behavior on opacity {
+    enabled: root.reveal >= 1
+    NumberAnimation { duration: 90 }
+  }
+
+  // Scale the stage up to the screen and slide it onto it. Both terms run
+  // linearly with lift, so every point travels in a straight line.
+  readonly property point scenePosition: {
+    var _ = [x, y, width, height, parent ? parent.x : 0, parent ? parent.y : 0]
+    return parent ? parent.mapToItem(null, x, y) : Qt.point(x, y)
+  }
+  readonly property real fullScaleX: stage.width > 0 ? screenSize.width / stage.width : 1
+  readonly property real fullScaleY: stage.height > 0 ? screenSize.height / stage.height : 1
+  transform: [
+    Scale {
+      xScale: 1 + (root.fullScaleX - 1) * root.lift
+      yScale: 1 + (root.fullScaleY - 1) * root.lift
+    },
+    Translate {
+      x: -(root.scenePosition.x + root.fullScaleX * (previewArea.x + stage.x)) * root.lift
+      y: -(root.scenePosition.y + root.fullScaleY * (previewArea.y + stage.y)) * root.lift
+    }
+  ]
 
   MouseArea {
     anchors.fill: parent
@@ -226,6 +317,7 @@ BorderSurface {
   Rectangle {
     anchors.fill: parent
     z: 2
+    opacity: root.chrome
     color: root.dropHovered
       ? Style.selectedFillFor(Color.menu.text, Color.accent)
       : (root.foreignDrag || root.keyboardSelected
@@ -241,7 +333,7 @@ BorderSurface {
     text: "Empty"
     textFormat: Text.PlainText
     color: Color.menu.text
-    opacity: 0.42
+    opacity: 0.42 * root.chrome
     font.family: Style.font.menuFamily
     font.pixelSize: Style.font.body
   }
@@ -298,7 +390,36 @@ BorderSurface {
       x: root.drawer ? 0 : root.snap((parent.width - width) / 2)
       y: root.snap((parent.height - height) / 2)
 
-      readonly property real inset: root.drawer ? Style.spacing.sm / 2 : Math.max(1, Style.space(2)) / 2
+      readonly property real inset: root.drawer ? Style.spacing.sm / 2 : Math.max(1, Style.space(2)) / 2 * root.chrome
+
+      // Hyprland's window outlines, shown only while the card is lifted and
+      // drawn at the screen's pixel width whatever the card's scale.
+      Repeater {
+        model: root.lift > 0 ? root.toplevelModel : []
+
+        Rectangle {
+          required property var modelData
+          required property int index
+
+          readonly property var rect: root.layoutRects[index] || null
+          readonly property var box: root.tileBox(rect)
+          readonly property real thickness: root.outlineWidth / Math.max(1, root.fullScaleX)
+
+          visible: rect !== null
+          enabled: false
+          x: box.x - thickness
+          y: box.y - thickness
+          width: box.width + thickness * 2
+          height: box.height + thickness * 2
+          z: rect && rect.floating ? 2 : 0
+          color: "transparent"
+          border.width: thickness
+          border.color: String(modelData.address || "") === root.activeAddress
+            || "0x" + String(modelData.address || "") === root.activeAddress
+            ? Color.accent : root.inactiveOutline
+          opacity: root.lift
+        }
+      }
 
       Repeater {
         model: root.toplevelModel
@@ -309,16 +430,19 @@ BorderSurface {
           required property int index
 
           readonly property var rect: root.layoutRects[index] || null
+          readonly property var box: root.tileBox(rect)
 
           visible: rect !== null
-          x: rect ? root.snap((rect.x + root.groupOffset.x) * stage.width + stage.inset) : 0
-          y: rect ? root.snap((rect.y + root.groupOffset.y) * stage.height + stage.inset) : 0
-          width: rect ? Math.max(1, root.snap(rect.width * stage.width - stage.inset * 2)) : 1
-          height: rect ? Math.max(1, root.snap(rect.height * stage.height - stage.inset * 2)) : 1
+          x: box.x
+          y: box.y
+          width: box.width
+          height: box.height
           z: rect && rect.floating ? 2 : 1
 
           toplevel: modelData
           capturing: root.capturing
+          snapshots: root.snapshots
+          chrome: root.chrome
           dropDirection: root.dropTargetPreview === previewItem ? root.dropTargetDirection : ""
           onActivated: root.windowActivated(modelData)
           onDragStarted: root.windowDragStarted(modelData)
@@ -336,7 +460,7 @@ BorderSurface {
     text: "+"
     textFormat: Text.PlainText
     color: Color.menu.text
-    opacity: root.dropHovered ? 1 : 0.58
+    opacity: (root.dropHovered ? 1 : 0.58) * root.chrome
     font.family: Style.font.menuFamily
     font.pixelSize: Style.font.displayLarge
     horizontalAlignment: Text.AlignHCenter
@@ -354,7 +478,7 @@ BorderSurface {
     anchors.margins: Style.spacing.sm
     z: 30
     readonly property bool revealed: cardHover.hovered && root.occupied
-      && !root.drawer && !root.addWorkspace && !root.dragActive
+      && !root.drawer && !root.addWorkspace && !root.dragActive && root.lift === 0
     opacity: revealed ? 1 : 0
     visible: opacity > 0
     enabled: revealed

@@ -7,7 +7,8 @@ const qml = fs.readFileSync(`${__dirname}/../Spaceview.qml`, 'utf8');
 const names = ['findDrawerWorkspace', 'drawerIsOpen', 'activateDrawer',
   'normalizedAddress', 'moveWindowToDrawer', 'sourceWorkspaceId',
   'moveWindowToWorkspace', 'moveCardSelection', 'cardIndexAfterMove',
-  'activateSelectedCard', 'dismissThenActivate', 'activateWindow', 'activateWorkspace', 'open'];
+  'activateSelectedCard', 'dismissThenActivate', 'activateWindow', 'activateWorkspace', 'open',
+  'focusedWorkspaceId', 'liftableWorkspace', 'leaveFor'];
 const functions = names.map(name => {
   const match = qml.match(new RegExp(`  function ${name}\\([^]*?\\n  \\}`));
   assert.ok(match, `QML function ${name} exists`);
@@ -23,7 +24,9 @@ function setup(workspaces = []) {
     dismiss() { this.opened = false; panel.visible = false; },
     gridCardCount: 3, cardCount: 4, columns: 3, rows: 1,
     workspaceCount: 2, nextWorkspaceId: 3, overviewCardModel: [1, 2, 3],
+    revealWhenReady() {}, startOpenAnimation() {},
   };
+  const animation = { stop() {}, restart() {} };
   const Hyprland = { workspaces: { values: workspaces }, focusedMonitor: {
     lastIpcObject: { specialWorkspace: { name: '' } },
   }, dispatch(command) { calls.push(command); },
@@ -31,6 +34,8 @@ function setup(workspaces = []) {
   };
   const context = vm.createContext({ root, panel, Hyprland, Qt: { callLater(fn) { fn(); } },
     rescueTimer: { restart() {} }, keyCatcher: { forceActiveFocus() {} },
+    openAnimation: animation, closeAnimation: animation, revealTimeout: animation,
+    slideSettleTimer: animation, windowSnapshots: { frames: {} },
   });
   vm.runInContext(functions, context);
   vm.runInContext(qml.match(/    function onRawEvent\([^]*?\n    \}/)[0], context);
@@ -53,17 +58,37 @@ test('window selection waits for its layer to close and activates exactly once',
   assert.equal(root.pendingActivation, null);
 });
 
-test('workspace, drawer, and Wayland fallback activation also wait for unmap', () => {
-  for (const kind of ['workspace', 'drawer', 'wayland']) {
+test('drawer and Wayland fallback activation also wait for unmap', () => {
+  for (const kind of ['drawer', 'wayland']) {
     const { root, calls, event } = setup();
     root.opened = true;
-    if (kind === 'workspace') root.activateWorkspace(2);
-    else if (kind === 'drawer') root.activateDrawer();
+    if (kind === 'drawer') root.activateDrawer();
     else root.activateWindow({ wayland: { activate() { calls.push('wayland'); } } });
     assert.equal(calls.length, 0, kind);
     event({ name: 'closelayer', data: 'spaceview' });
     assert.equal(calls.length, 1, kind);
   }
+});
+
+test('picking another workspace switches behind the overview and does not switch twice', () => {
+  const { root, Hyprland, calls, event } = setup();
+  Hyprland.focusedWorkspace = { id: 1 };
+  root.opened = true;
+  root.activateWorkspace(2);
+  assert.deepEqual(calls, ['hl.dsp.focus({ workspace = "2" })']);
+  Hyprland.focusedWorkspace = { id: 2 };
+  event({ name: 'closelayer', data: 'spaceview' });
+  assert.equal(calls.length, 1);
+});
+
+test('picking a window on another workspace switches early but focuses only after unmap', () => {
+  const { root, Hyprland, calls, event } = setup();
+  Hyprland.focusedWorkspace = { id: 1 };
+  root.opened = true;
+  root.activateWindow({ address: 'abc123', workspace: { id: 2 } });
+  assert.deepEqual(calls, ['hl.dsp.focus({ workspace = "2" })']);
+  event({ name: 'closelayer', data: 'spaceview' });
+  assert.deepEqual(calls.slice(1), ['hl.dsp.focus({ window = "address:0xabc123" })']);
 });
 
 test('closing without selection or receiving an old close while reopened does not focus', () => {
