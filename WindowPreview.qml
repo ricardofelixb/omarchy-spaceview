@@ -26,12 +26,48 @@ BorderSurface {
     if (!desktopEntry || !desktopEntry.icon) return ""
     return Quickshell.iconPath(desktopEntry.icon, true)
   }
+  property bool hadFrame: false
+  property bool restartingCapture: false
+  property int captureRetries: 0
+
+  // A tile made for a window that is still resizing, as one just dropped on
+  // another workspace, never gets a first frame. Dropping the source for a
+  // moment starts a fresh capture once the window has settled.
+  Timer {
+    interval: 250
+    repeat: true
+    running: root.capturing && root.waylandToplevel !== null
+      && !preview.hasContent && root.captureRetries < 5
+    onTriggered: {
+      root.captureRetries++
+      root.restartingCapture = true
+      Qt.callLater(function() { root.restartingCapture = false })
+    }
+  }
+  property real lastAspect: 1
+
+  function takeSnapshot() {
+    if (!root.snapshots || !preview.hasContent) return
+    var frames = root.snapshots.frames
+    var key = root.address
+    preview.grabToImage(function(result) { frames[key] = result })
+  }
+
   readonly property real titleHeight: Math.min(height * 0.3,
     Math.max(Style.space(28), Style.font.bodySmall + Style.spacing.controlPaddingY * 2))
 
   // Live capture only runs while the overview is on screen: a closed overview
   // has no business streaming every window on the machine.
   property bool capturing: true
+  // 1 in the grid, 0 while the card fills the screen during the open and
+  // close animation: the tile's frame and title fade so only the window shows.
+  property real chrome: 1
+  // A window that will never hand us a frame must not hold the animation back.
+  readonly property bool frameReady: !capturing || !waylandToplevel || preview.hasContent || dragPicture.ready
+  // Pictures of dragged windows, by address, shared by every tile. A window
+  // dropped onto another workspace gets a new tile, which shows the picture
+  // taken as its drag began.
+  property var snapshots: null
 
   // "l", "r", "u" or "d" while a dragged window would land on that side of
   // this one; empty when this tile is not the drop target.
@@ -47,17 +83,21 @@ BorderSurface {
 
   onDragScenePositionChanged: if (previewDrag.active) root.dragMoved(dragScenePosition)
 
-  radius: Style.cornerRadius
+  radius: Style.cornerRadius * chrome
   color: previewHover.hovered || dragging
     ? Style.hoverFillFor(Color.menu.text, Color.accent)
-    : Util.alpha(Color.background, 0.52)
+    : Util.alpha(Color.background, 0.52 * chrome)
   borderSpec: previewHover.hovered
     ? Border.controlSpec("hover-cursor", Color.menu.text, Color.accent)
-    : Border.flat(Util.alpha(Color.menu.border, 0.32), Math.max(1, Style.normalBorderWidth))
+    : Border.flat(Util.alpha(Color.menu.border, 0.32 * chrome), Math.max(1, Style.normalBorderWidth))
   clip: true
   opacity: dragging ? 0.58 : 1
 
-  Behavior on color { ColorAnimation { duration: 60 } }
+  // Off while the tile fades with its lifting card; see WorkspaceCard.
+  Behavior on color {
+    enabled: root.chrome >= 1
+    ColorAnimation { duration: 60 }
+  }
   Behavior on opacity { NumberAnimation { duration: 60 } }
 
   Item {
@@ -68,10 +108,34 @@ BorderSurface {
     anchors.bottom: parent.bottom
     clip: true
 
+    // A window resized while the overview is open, as windows are when one
+    // is dragged between workspaces, loses its live capture. This copy of
+    // its last frame, kept under the live one, shows in its place.
+    ShaderEffectSource {
+      id: lastFrame
+      anchors.centerIn: parent
+      width: Math.min(parent.width, parent.height * root.lastAspect)
+      height: Math.min(parent.height, parent.width / root.lastAspect)
+      sourceItem: preview
+      live: preview.hasContent
+      visible: !preview.hasContent && root.hadFrame
+    }
+
+    Image {
+      id: dragPicture
+      readonly property bool ready: status === Image.Ready
+      property var grab: root.snapshots ? root.snapshots.frames[root.address] || null : null
+      anchors.fill: parent
+      visible: !preview.hasContent && !root.hadFrame && ready
+      source: grab ? grab.url : ""
+      fillMode: Image.PreserveAspectFit
+      smooth: true
+    }
+
     ScreencopyView {
       id: preview
       anchors.centerIn: parent
-      captureSource: root.capturing ? root.waylandToplevel : null
+      captureSource: root.capturing && !root.restartingCapture ? root.waylandToplevel : null
       live: root.capturing
       paintCursor: false
       width: {
@@ -83,10 +147,16 @@ BorderSurface {
         return Math.min(parent.height, parent.width * sourceSize.height / sourceSize.width)
       }
       visible: hasContent
+      onHasContentChanged: if (hasContent) {
+        root.hadFrame = true
+        root.captureRetries = 0
+      }
+      onSourceSizeChanged: if (hasContent && sourceSize.width > 0 && sourceSize.height > 0)
+        root.lastAspect = sourceSize.width / sourceSize.height
     }
 
     Image {
-      visible: !preview.hasContent && source !== ""
+      visible: !preview.hasContent && !root.hadFrame && !dragPicture.ready && source !== ""
       anchors.centerIn: parent
       width: Math.min(parent.width, parent.height) * 0.34
       height: width
@@ -124,6 +194,7 @@ BorderSurface {
     anchors.right: parent.right
     anchors.bottom: parent.bottom
     height: root.titleHeight
+    opacity: root.chrome
     color: Util.alpha(Color.menu.background, 0.92)
 
     Row {
@@ -181,6 +252,7 @@ BorderSurface {
     onActiveChanged: {
       if (active) {
         dragProxy.dragSessionActive = true
+        root.takeSnapshot()
         root.dragStarted(root.toplevel)
       } else if (dragProxy.dragSessionActive) {
         dragProxy.Drag.drop()
